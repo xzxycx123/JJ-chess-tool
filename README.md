@@ -4,25 +4,14 @@ Windows 桌面工具。抓取 scrcpy 投屏中的棋盘，调用 Pikafish 给出
 
 <img src="assets/1f6bcbac3605365e9c62bfd07bee2382.png" width="897" height="732" alt="image">
 
-## Windows x64 发行版
-
-- **独立 EXE** `JJ-Chess-Tool-win64.exe` 双击即可启动。内置 Python、Pillow、Pikafish、权重和 scrcpy。
-- **Python 版** 解压 `JJ-Chess-Tool-python-win64.zip`，使用带 Tkinter 的 64 位 Python 3.10+。首次运行前在解压目录执行 `python -m pip install -r requirements.txt`，然后双击 `start.cmd`。Pikafish 和 scrcpy 已随 ZIP 提供。
 
 ## 开始使用
 
-1. 启动任一发行版。
+1. 终端克隆git仓库或者下载压缩包
 2. 在 Android 手机上开启 USB 调试，用数据线连接电脑，点击「连接投屏」。手机弹出授权提示时选择允许，然后打开象棋棋盘。
 3. 在助手中选择当前执棋方，点击「抓取并分析」。每次走棋后可以重新抓取。也可以用「打开截图」读取本地画面，再点击「分析当前棋盘」。
 4. 启动时会显示随目录提供的 `UI.png` 示例，可直接点击「分析当前棋盘」试用。
 
-## 从源码运行与构建
-
-1. 在项目目录解压 [scrcpy 5.0.1 Windows x64](https://github.com/Genymobile/scrcpy/releases/tag/v5.0.1)，保留 `scrcpy-win64-v5.0.1/` 目录。
-2. 将 [Pikafish 2026-09-06](https://github.com/official-pikafish/Pikafish/releases/tag/Pikafish-2026-09-06) 的 Windows x64 引擎、`pikafish.nnue`、`Copying.txt`、`NNUE-License.md` 和 `AUTHORS` 放到项目下的 `Pikafish/`。
-3. 安装依赖后双击 `start.cmd`。构建发行版时执行 `python -m pip install -r requirements-build.txt`，再执行 `python build_release.py`。
-
-构建输出位于 `dist/`。在 GitHub Releases 上传 EXE、ZIP 和 `SHA256SUMS.txt`。组件来源及许可见 [第三方说明](THIRD_PARTY_NOTICES.md)。
 
 ## 自动模式
 
