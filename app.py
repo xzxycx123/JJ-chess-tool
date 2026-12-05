@@ -1,4 +1,5 @@
 import tkinter as tk
+from dataclasses import dataclass, replace
 from pathlib import Path
 from queue import Empty, Queue
 from threading import Thread
@@ -12,10 +13,12 @@ from board import Geometry, PIECE_NAMES, PIECES, Position, Recognizer, bottom_co
 from board_stream import BoardFrame, BoardStream
 from engine import Analysis, analyze
 from mirror import Mirror, enable_dpi_awareness, prepare_frame
+from rematch import RematchButton
 
 
 ROOT = Path(__file__).resolve().parent
 REFERENCE = ROOT / "UI.png"
+REMATCH_REFERENCE = ROOT / "assets" / "rematch-button.png"
 BG = "#101712"
 PANEL = "#18231c"
 CANVAS = "#111b15"
@@ -47,6 +50,12 @@ def button(parent, text, command, primary=False):
     )
 
 
+@dataclass
+class RematchSession:
+    button_seen: bool = False
+    waiting_for_opening: bool = False
+
+
 class App:
     def __init__(self, root: tk.Tk):
         self.root = root
@@ -71,6 +80,7 @@ class App:
         self.options = AutoOptions()
         self.settings_window = None
         self.tracker = None
+        self.rematch = None
         self.stream = None
         self.watch_timer = None
         self.move_plan = None
@@ -156,6 +166,8 @@ class App:
         self.auto_button.pack(side="left", fill="x", expand=True)
         self.sync_button = button(auto_actions, "同步局面", self.open_sync)
         self.sync_button.pack(side="right", padx=(7, 0))
+        self.one_click_button = button(inner, "一键游戏", self.toggle_one_click, primary=True)
+        self.one_click_button.pack(fill="x", pady=(7, 0))
         tk.Frame(inner, bg=LINE, height=1).pack(fill="x", pady=15)
 
         label(inner, "局势评分", 14, bold=True).pack(fill="x")
@@ -342,11 +354,12 @@ class App:
                      for row, line in enumerate(self.recognition.board))
 
     def update_player(self, board, uncertain):
-        if any(row >= 7 and 3 <= col <= 5 for row, col in uncertain):
-            return
-        color = bottom_color(board)
-        if color is not None:
-            self.player_label.configure(text=f"下方 {'红方' if color else '黑方'}", fg=RED if color else BLACK)
+        confirmed = not any(row >= 7 and 3 <= col <= 5 for row, col in uncertain)
+        self.show_player("下方", bottom_color(board) if confirmed else None)
+
+    def show_player(self, label, color):
+        text = "" if color is None else f"{label} {'红方' if color else '黑方'}"
+        self.player_label.configure(text=text, fg=RED if color else BLACK)
 
     def connect(self):
         try:
@@ -382,8 +395,12 @@ class App:
         self.calibrate_button.configure(state="disabled" if self.busy or automatic or self.frame is None else "normal")
         self.analyze_button.configure(state="disabled" if blocked or self.recognition is None else "normal")
         can_start = not blocked and mirror_available and self.click_process is None
-        self.auto_button.configure(text="停止自动" if automatic else "开始自动",
-                                   state="normal" if automatic or can_start else "disabled")
+        one_click = self.rematch is not None
+        regular = automatic and not one_click
+        self.auto_button.configure(text="停止自动" if regular else "开始自动",
+                                   state="normal" if regular or can_start else "disabled")
+        self.one_click_button.configure(text="停止一键游戏" if one_click else "一键游戏",
+                                        state="normal" if one_click or can_start else "disabled")
         self.sync_button.configure(state="normal" if automatic and self.click_process is None else "disabled")
         current = "disabled" if blocked else "readonly"
         if self.side.cget("state") != current:
@@ -399,6 +416,12 @@ class App:
         self.start_analysis()
 
     def toggle_automatic(self):
+        self.toggle_game_mode()
+
+    def toggle_one_click(self):
+        self.toggle_game_mode(one_click=True)
+
+    def toggle_game_mode(self, *, one_click=False):
         if self.tracker is not None:
             self.stop_automatic("自动模式已停止。")
             return
@@ -408,15 +431,25 @@ class App:
         if not self.mirror.window():
             self.set_status("请先连接投屏，并在手机上打开棋盘。", error=True)
             return
-        if self.options.play and (not self.mirror.serial or not self.mirror.texture):
+        options = replace(self.options, play=True, play_red=None) if one_click else self.options
+        if options.play and (not self.mirror.serial or not self.mirror.texture):
             self.set_status("投屏还未就绪，请等手机画面出现后重试。", error=True)
             return
-        self.tracker = GameTracker(self.options, self.side.current() == 0)
+        find_rematch = None
+        if one_click:
+            try:
+                find_rematch = RematchButton(REMATCH_REFERENCE).find
+            except OSError:
+                self.set_status("无法加载「再来一局」按钮图样。", error=True)
+                return
+        self.rematch = RematchSession() if one_click else None
+        self.tracker = GameTracker(options, None if one_click else self.side.current() == 0)
         if self.source != self.mirror.process:
             self.geometry = Geometry()
-        self.stream = BoardStream(self.mirror.capture, self.recognizer.recognize, self.geometry)
+        self.stream = BoardStream(self.mirror.capture, self.recognizer.recognize, self.geometry, find_rematch)
         self.tap_revision = -1
         self.auto_result = None
+        self.show_player("我方", None)
         self.clear_analysis()
         self.update_controls()
         self.set_status("正在读取实时棋盘。")
@@ -432,6 +465,7 @@ class App:
         self.close_sync()
         self.cancel_reaction()
         self.tracker = None
+        self.rematch = None
         self.auto_result = None
         self.update_controls()
         self.set_status(text, error=error)
@@ -467,10 +501,11 @@ class App:
         self.close_sync()
         if self.tracker is None:
             return
-        self.tracker = GameTracker(self.tracker.options, red_to_move)
+        self.tracker = GameTracker(self.tracker.options, red_to_move, detect_opening=False)
         self.tap_revision = -1
         self.side.current(0 if red_to_move else 1)
         self.auto_result = None
+        self.show_player("我方", None)
         self.clear_analysis()
         self.set_status("正在重新确认当前棋盘。")
         self.confirm_source = False
@@ -486,6 +521,8 @@ class App:
         if sample is None:
             return
         if isinstance(sample, Exception):
+            if self.rematch is not None:
+                self.rematch.button_seen = False
             tracker.observe(None)
             self.clear_analysis(redraw=False)
             self.set_status(f"{sample} 正在等待投屏恢复。", error=True)
@@ -495,13 +532,57 @@ class App:
             self.stop_automatic("投屏画面尺寸或设备已变化，请确认棋盘后重新启动。", error=True)
             return
         if self.sync_window is not None:
+            if self.rematch is not None:
+                self.rematch.button_seen = False
             self.frame = sample.image
             self.refresh_live_preview()
+            return
+        if self.rematch is not None:
+            if sample.rematch_point is not None:
+                self.observe_rematch(tracker, sample)
+                self.refresh_live_preview()
+                return
+            self.rematch.button_seen = False
+            if self.rematch.waiting_for_opening and (
+                    self.click_process is not None or sample.captured_at <= self.clicked_at):
+                return
+        if sample.reading is None:
             return
         self.observe_live_board(tracker, sample)
         if self.tracker is tracker:
             self.advance_step(sample)
             self.refresh_live_preview()
+
+    def observe_rematch(self, tracker, sample: BoardFrame):
+        rematch = self.rematch
+        confirmed = rematch.button_seen
+        fresh = monotonic() - sample.captured_at <= 0.5
+        rematch.button_seen = fresh
+        tracker.observe(None)
+        self.cancel_reaction()
+        self.frame = sample.image
+        self.source = self.mirror.process
+        self.recognition = None
+        self.source_label.configure(text="结算画面")
+        self.show_player("我方", None)
+        self.clear_analysis(redraw=False)
+        if rematch.waiting_for_opening:
+            self.set_status("已点击「再来一局」，正在等待新棋局。")
+            return
+        self.set_status("本局已结束，正在确认「再来一局」按钮。")
+        if not confirmed or not fresh or self.click_process is not None:
+            return
+        try:
+            self.click_process = self.mirror.tap(sample.image, sample.rematch_point)
+        except (OSError, ValueError) as error:
+            self.stop_automatic(str(error), error=True)
+            return
+        self.clicked_at = monotonic()
+        self.tap_revision = sample.revision
+        self.tracker = GameTracker(tracker.options, None)
+        self.auto_result = None
+        rematch.waiting_for_opening = True
+        self.set_status("已点击「再来一局」，正在等待新棋局。")
 
     def observe_live_board(self, tracker, sample: BoardFrame):
         image, reading = sample.image, sample.reading
@@ -510,7 +591,8 @@ class App:
         self.source_label.configure(text="实时棋盘")
         self.recognition = reading
         self.corrections.clear()
-        self.update_player(reading.board, reading.uncertain)
+        if not tracker.options.play:
+            self.update_player(reading.board, reading.uncertain)
         previous = tracker.position
         observed = self.observed_board(tracker, reading)
         try:
@@ -528,13 +610,21 @@ class App:
         if position is None:
             self.clear_analysis(redraw=False)
             if self.move_plan is None:
-                if reading.lifted is not None:
+                if self.rematch is not None and self.rematch.waiting_for_opening:
+                    self.set_status("已点击「再来一局」，正在等待新棋局。")
+                elif self.rematch is not None and tracker.position is None:
+                    self.set_status("正在等待标准开局。对局已开始时可点击「同步局面」。")
+                elif reading.lifted is not None:
                     self.set_status("棋子已抬起，等待落子。")
                 else:
                     self.set_status("正在确认棋盘。" if not reading.uncertain else "识图有疑点，等待清晰的棋盘。")
         elif position != previous:
             self.cancel_reaction()
             self.auto_result = None
+            if self.rematch is not None:
+                self.rematch.waiting_for_opening = False
+            if tracker.options.play:
+                self.show_player("我方", tracker.play_red)
             self.side.current(0 if position.red_to_move else 1)
             self.clear_analysis(redraw=False)
         if position is None:
@@ -574,13 +664,19 @@ class App:
     def schedule_move(self, position, result):
         tracker = self.tracker
         if not result.move:
-            self.stop_automatic("当前一方无合法走法，自动模式已停止。")
+            if self.rematch is None:
+                self.stop_automatic("当前一方无合法走法，自动模式已停止。")
+            else:
+                self.cancel_reaction()
+                self.set_status("本局已结束，正在寻找「再来一局」。")
             return
         if (not tracker.can_play(position) or self.move_plan is not None
                 or self.click_process is not None or self.sync_window is not None):
             return
         try:
-            self.move_plan = MovePlan.create(position, result.move, tracker.options)
+            self.move_plan = MovePlan.create(
+                position, result.move, tracker.options, time_factor=result.move_time_factor(position),
+            )
         except ValueError as error:
             self.stop_automatic(str(error), error=True)
             return
@@ -589,7 +685,7 @@ class App:
     def schedule_step(self):
         plan = self.move_plan
         step = plan.steps[0]
-        self.confirm_source = step.action == "land"
+        self.confirm_source = step.action == "land" and step.delay > 0
         if self.confirm_source:
             self.step_ready_at = monotonic()
             self.set_status("等待画面确认抬子。")
@@ -599,7 +695,8 @@ class App:
     def delay_step(self, plan):
         step = plan.steps[0]
         actions = {"decoy": "试抬", "select": "抬推荐棋子", "cancel": "取消试抬", "land": "落子"}
-        self.set_status(f"思考 {step.delay:.3g} 秒后{actions[step.action]}。")
+        action = actions[step.action]
+        self.set_status(f"思考 {step.delay:.3g} 秒后{action}。" if step.delay else f"正在{action}。")
         self.confirm_source = False
         self.step_ready_at = monotonic() + step.delay
 
@@ -871,12 +968,13 @@ class App:
         self.analysis_session = tracker
         self.update_controls()
         self.set_status("Pikafish 正在分析…")
-        Thread(target=self.run_analysis, args=(position,), daemon=True).start()
+        adaptive_time = tracker is not None and tracker.can_play(position)
+        Thread(target=self.run_analysis, args=(position, adaptive_time), daemon=True).start()
         self.root.after(75, self.check_analysis)
 
-    def run_analysis(self, position):
+    def run_analysis(self, position, adaptive_time: bool = False):
         try:
-            result = analyze(position)
+            result = analyze(position, adaptive_time=adaptive_time)
         except (ValueError, OSError) as error:
             result = error
         self.result.put((position, result))
@@ -912,9 +1010,9 @@ class App:
     def show_analysis(self, position: Position, result: Analysis):
         depth = f" · 深度 {result.depth}" if result.depth else ""
         if result.score_kind == "cp":
-            scores = [f"{value / 100:+.2f}" if value else "0.00"
+            scores = [f"{value:+d}" if value else "0"
                       for value in (result.red_score, -result.red_score)]
-            detail = f"Pikafish 局势分{depth}"
+            detail = f"Pikafish 局势分（cp）{depth}"
         else:
             scores = ["胜势", "败势"] if result.red_score > 0 else ["败势", "胜势"]
             winner = "红方" if result.red_score > 0 else "黑方"

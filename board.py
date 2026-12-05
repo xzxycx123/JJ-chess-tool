@@ -13,6 +13,7 @@ REFERENCE_ROWS = (
     "RNBAKABNR", ".........", ".C.....C.", "P.P.P.P.P", ".........",
     ".........", "p.p.p.p.p", ".c.....c.", ".........", "rnbakabnr",
 )
+OPENING_BOARD = tuple(tuple(reversed(row)) for row in reversed(REFERENCE_ROWS))
 PIECE_NAMES = dict(zip("RNBAKCPrnbakcp", "车马相仕帅炮兵车马象士将炮卒"))
 PIECES = "RNBAKCP"
 MAX_COUNTS = {"K": 1, "A": 2, "B": 2, "N": 2, "R": 2, "C": 2, "P": 5}
@@ -230,6 +231,19 @@ class Position:
     board: Board
     red_to_move: bool
     rotated: bool
+
+    @classmethod
+    def from_opening(cls, board: Board) -> "Position | None":
+        color = bottom_color(board)
+        if color is None:
+            return None
+        opening = cls(OPENING_BOARD, True, not color)
+        if board == opening.screen_board():
+            return opening
+        try:
+            return opening.follow(board)
+        except ValueError:
+            return None
 
     @classmethod
     def from_screen(cls, board: Board, red_to_move: bool):

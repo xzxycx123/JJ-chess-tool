@@ -17,8 +17,9 @@ ROOT = Path(__file__).resolve().parent
 EXE_NAME = "JJ-Chess-Tool-win64"
 PYTHON_ZIP = "JJ-Chess-Tool-python-win64"
 APP_FILES = (
-    "app.py", "board.py", "board_stream.py", "automation.py", "engine.py", "mirror.py",
+    "app.py", "board.py", "board_stream.py", "automation.py", "engine.py", "mirror.py", "rematch.py",
     "start.cmd", "requirements.txt", "README.md", "THIRD_PARTY_NOTICES.md", "UI.png",
+    "assets/rematch-button.png",
 )
 ENGINE_FILES = (ENGINE_NAME, "pikafish.nnue", "Copying.txt", "NNUE-License.md", "AUTHORS")
 SCRCPY_FILES = (
@@ -31,7 +32,9 @@ SCRCPY_FILES = (
 def copy_files(source: Path, destination: Path, names: tuple[str, ...]):
     destination.mkdir(parents=True, exist_ok=True)
     for name in names:
-        shutil.copy2(source / name, destination / name)
+        target = destination / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source / name, target)
 
 
 def copy_python_notices(destination: Path):
@@ -67,6 +70,7 @@ def build(pikafish: Path, scrcpy: Path):
         ]
         for path, destination in (
             (package / "UI.png", "."), (package / "THIRD_PARTY_NOTICES.md", "."),
+            (package / "assets" / "rematch-button.png", "assets"),
             (package / "Pikafish", "Pikafish"), (package / SCRCPY_DIR.name, SCRCPY_DIR.name),
             (notices, "licenses"),
         ):

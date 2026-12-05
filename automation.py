@@ -3,7 +3,7 @@ from dataclasses import dataclass
 from math import isfinite
 from random import random, shuffle, uniform
 
-from board import Board, Position, Square, bottom_color, move_squares
+from board import Board, Position, Square, move_squares
 
 
 HESITATION_CHANCE = 0.20
@@ -42,21 +42,21 @@ class MovePlan:
     recovered: bool = False
 
     @classmethod
-    def create(cls, position: Position, move: str, options: AutoOptions):
+    def create(cls, position: Position, move: str, options: AutoOptions, *, time_factor: float = 1.0):
         source, target = move_squares(move)
         expected = position.after_move(source, target)
         start, finish = position.to_screen(source), position.to_screen(target)
         other = None
-        if options.hesitate and random() < HESITATION_CHANCE:
+        if time_factor > 0 and options.hesitate and random() < HESITATION_CHANCE:
             other = _other_piece(position, source)
-        think = uniform(options.minimum, options.maximum)
-        hold = uniform(options.hold_minimum, options.hold_maximum)
+        think = uniform(options.minimum, options.maximum) * time_factor
+        hold = uniform(options.hold_minimum, options.hold_maximum) * time_factor
         if other is None:
             steps = [TapStep("select", start, None, think)]
         else:
             other = position.to_screen(other)
             steps = [TapStep("decoy", other, None, think),
-                     TapStep("select", start, other, uniform(0.25, 0.55))]
+                     TapStep("select", start, other, uniform(0.25, 0.55) * time_factor)]
         steps.append(TapStep("land", finish, start, hold))
         return cls(position, expected, deque(steps), other)
 
@@ -90,19 +90,29 @@ def _other_piece(position: Position, excluded: Square) -> Square | None:
 
 
 class GameTracker:
-    def __init__(self, options: AutoOptions, first_red: bool):
+    def __init__(self, options: AutoOptions, first_red: bool | None, *, detect_opening: bool = True):
         self.options = options
         self.first_red = first_red
+        self.detect_opening = detect_opening
         self.last_reading: Board | None = None
         self.position: Position | None = None
         self.expected: Position | None = None
+
+    @property
+    def play_red(self) -> bool | None:
+        if self.options.play_red is not None:
+            return self.options.play_red
+        return not self.position.rotated if self.position is not None else None
 
     def observe(self, board: Board | None) -> Position | None:
         if board is None or board != self.last_reading:
             self.last_reading = board
             return None
         if self.position is None:
-            self.position = Position.from_screen(board, self.first_red)
+            if self.detect_opening:
+                self.position = Position.from_opening(board)
+            if self.position is None and self.first_red is not None:
+                self.position = Position.from_screen(board, self.first_red)
         elif board != self.position.screen_board():
             self.position = self.position_after_gap(board)
             self.expected = None
@@ -127,9 +137,6 @@ class GameTracker:
                 return self.expected.follow_two(board)
 
     def can_play(self, position: Position) -> bool:
-        color = self.options.play_red
-        if color is None:
-            color = bottom_color(position.screen_board())
-        return (self.options.play and color == position.red_to_move
+        return (self.options.play and self.play_red == position.red_to_move
                 and self.position == position and self.expected is None
                 and self.last_reading == position.screen_board())
