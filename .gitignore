@@ -1,0 +1,17 @@
+# Python and editor files
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Local dependencies, captures, and release output
+
+/.local/
+/dist/
+/build/
