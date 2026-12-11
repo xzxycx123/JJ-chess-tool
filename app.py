@@ -1,5 +1,6 @@
 import tkinter as tk
 from dataclasses import dataclass, replace
+from math import copysign
 from pathlib import Path
 from queue import Empty, Queue
 from threading import Thread
@@ -14,6 +15,7 @@ from board_stream import BoardFrame, BoardStream
 from engine import Analysis, analyze
 from mirror import Mirror, enable_dpi_awareness, prepare_frame
 from rematch import RematchButton
+from settings import load_settings, save_settings
 
 
 ROOT = Path(__file__).resolve().parent
@@ -32,6 +34,9 @@ FONT = "Microsoft YaHei UI"
 CORNER_NAMES = ("左上", "右上", "左下", "右下")
 PLAY_COLORS = (None, True, False)
 SCORE_BAR_LIMIT = 1000
+SCORE_TRAIL_HOLD = 0.16
+SCORE_TRAIL_DECAY = 0.48
+SCORE_TRAIL_COLOR = "#f4c84a"
 
 
 def label(parent, text="", size=11, fg=TEXT, bg=PANEL, bold=False, **options):
@@ -40,14 +45,21 @@ def label(parent, text="", size=11, fg=TEXT, bg=PANEL, bold=False, **options):
                     justify="left", anchor="w", **options)
 
 
-def button(parent, text, command, primary=False):
+def button(parent, text, command, primary=False, *, pady=8):
     return tk.Button(
         parent, text=text, command=command, font=(FONT, 10, "bold"), relief="flat",
-        bd=0, padx=14, pady=8, cursor="hand2", fg=BG if primary else TEXT,
+        bd=0, padx=14, pady=pady, cursor="hand2", fg=BG if primary else TEXT,
         bg=ACCENT if primary else LINE, disabledforeground="#7d8c81",
         activebackground="#ffe3aa" if primary else "#455e4d",
         activeforeground=BG if primary else TEXT,
     )
+
+
+def black_score_share(result: Analysis) -> float:
+    if result.score_kind == "cp":
+        advantage = max(-SCORE_BAR_LIMIT, min(SCORE_BAR_LIMIT, result.red_score))
+        return 0.5 - 0.45 * advantage / SCORE_BAR_LIMIT
+    return 0.05 if result.red_score > 0 else 0.95
 
 
 @dataclass
@@ -72,13 +84,18 @@ class App:
         self.arrow = None
         self.last_score = None
         self.last_score_detail = ""
+        self.score_bar_share: float | None = None
+        self.score_trail: tuple[float, float] | None = None
+        self.score_timer = None
+        self.manual_evaluation: tuple[Position, Analysis, int | None] | None = None
         self.result: Queue[tuple[Position, Analysis | Exception]] = Queue()
         self.busy = False
         self.analysis_session = None
         self.last_reported_process = None
-        self.show_arrow = tk.BooleanVar(root, True)
-        self.options = AutoOptions()
+        self.options, show_arrow = load_settings()
+        self.show_arrow = tk.BooleanVar(root, show_arrow)
         self.settings_window = None
+        self.settings_commit = None
         self.tracker = None
         self.rematch = None
         self.stream = None
@@ -89,7 +106,6 @@ class App:
         self.preview_at = 0.0
         self.tap_revision = -1
         self.sync_window = None
-        self.auto_result = None
         self.click_process = None
         self.clicked_at = 0.0
 
@@ -144,7 +160,7 @@ class App:
         sidebar.pack(side="right", fill="y")
         sidebar.pack_propagate(False)
         inner = tk.Frame(sidebar, bg=PANEL)
-        inner.pack(expand=True, fill="both", padx=18, pady=17)
+        inner.pack(expand=True, fill="both", padx=18, pady=10)
         label(inner, "当前执棋方", 11, fg=MUTED).pack(fill="x")
         style = ttk.Style(self.root)
         style.theme_use("clam")
@@ -156,23 +172,23 @@ class App:
         self.side = ttk.Combobox(inner, values=("红方", "黑方"), state="readonly",
                                  style="Side.TCombobox", font=(FONT, 11))
         self.side.current(0)
-        self.side.pack(fill="x", pady=(6, 10))
+        self.side.pack(fill="x", pady=(4, 7))
         self.side.bind("<<ComboboxSelected>>", self.change_side)
-        self.analyze_button = button(inner, "分析当前棋盘", self.start_analysis, primary=True)
+        self.analyze_button = button(inner, "分析当前棋盘", self.start_analysis, primary=True, pady=5)
         self.analyze_button.pack(fill="x")
         auto_actions = tk.Frame(inner, bg=PANEL)
-        auto_actions.pack(fill="x", pady=(7, 0))
-        self.auto_button = button(auto_actions, "开始自动", self.toggle_automatic)
+        auto_actions.pack(fill="x", pady=(5, 0))
+        self.auto_button = button(auto_actions, "开始自动", self.toggle_automatic, pady=5)
         self.auto_button.pack(side="left", fill="x", expand=True)
-        self.sync_button = button(auto_actions, "同步局面", self.open_sync)
+        self.sync_button = button(auto_actions, "同步局面", self.open_sync, pady=5)
         self.sync_button.pack(side="right", padx=(7, 0))
-        self.one_click_button = button(inner, "一键游戏", self.toggle_one_click, primary=True)
-        self.one_click_button.pack(fill="x", pady=(7, 0))
-        tk.Frame(inner, bg=LINE, height=1).pack(fill="x", pady=15)
+        self.one_click_button = button(inner, "一键游戏", self.toggle_one_click, primary=True, pady=5)
+        self.one_click_button.pack(fill="x", pady=(5, 0))
+        tk.Frame(inner, bg=LINE, height=1).pack(fill="x", pady=7)
 
         label(inner, "局势评分", 14, bold=True).pack(fill="x")
         scores = tk.Frame(inner, bg=PANEL)
-        scores.pack(fill="x", pady=(10, 6))
+        scores.pack(fill="x", pady=(6, 4))
         self.score_labels = []
         for index, (color, anchor) in enumerate(((BLACK, "w"), (RED, "e"))):
             value = label(scores, "", 12, fg=color, bold=True)
@@ -184,12 +200,12 @@ class App:
         self.score_bar.pack(fill="x")
         self.score_bar.bind("<Configure>", self.draw_score_bar)
         self.score_detail = label(inner, "", 9, fg=MUTED, wraplength=260)
-        self.score_detail.pack(fill="x", pady=(7, 0))
-        tk.Frame(inner, bg=LINE, height=1).pack(fill="x", pady=19)
+        self.score_detail.pack(fill="x", pady=(4, 0))
+        tk.Frame(inner, bg=LINE, height=1).pack(fill="x", pady=8)
 
         label(inner, "推荐走法", 14, bold=True).pack(fill="x")
         self.move_label = label(inner, "", 21, fg=ACCENT, bold=True, wraplength=260)
-        self.move_label.pack(fill="x", pady=(8, 4))
+        self.move_label.pack(fill="x", pady=(5, 2))
         self.move_detail = label(inner, "", 10, fg=MUTED, wraplength=260)
         self.move_detail.pack(fill="x")
 
@@ -203,6 +219,14 @@ class App:
     def set_status(self, text, error=False):
         self.status.configure(text=text, fg=RED if error else TEXT)
 
+    def persist_settings(self, options, parent):
+        try:
+            save_settings(options, self.show_arrow.get())
+        except OSError as error:
+            messagebox.showerror("设置", f"保存设置失败。{error}", parent=parent)
+            return False
+        return True
+
     def open_settings(self):
         if self.settings_window is not None and self.settings_window.winfo_exists():
             self.settings_window.lift()
@@ -215,8 +239,14 @@ class App:
         window.resizable(False, False)
         panel = tk.Frame(window, bg=PANEL)
         panel.pack(fill="both", padx=18, pady=16)
+
+        def update_arrow():
+            if not self.persist_settings(self.options, window):
+                self.show_arrow.set(not self.show_arrow.get())
+            self.draw()
+
         tk.Checkbutton(
-            panel, text="显示推荐箭头", variable=self.show_arrow, command=self.draw,
+            panel, text="显示推荐箭头", variable=self.show_arrow, command=update_arrow,
             font=(FONT, 11), bg=PANEL, fg=TEXT, selectcolor=CANVAS,
             activebackground=PANEL, activeforeground=TEXT, highlightthickness=0,
         ).pack(anchor="w", pady=(0, 12))
@@ -265,24 +295,31 @@ class App:
         def save(start=False):
             playing = mode.current() == 1
             try:
-                delays = (tuple(float(entry.get()) for entry in entries) if playing
-                          else tuple(value for _, low, high in intervals for value in (low, high)))
+                delays = tuple(float(entry.get()) for entry in entries)
                 options = AutoOptions(playing, PLAY_COLORS[side.current()], *delays, hesitate.get())
             except ValueError:
                 messagebox.showerror("设置", "请输入有效的反应时间区间。下限至少为 0 秒，且不能超过上限。",
                                      parent=window)
-                return
+                return False
+            if not self.persist_settings(options, window):
+                return False
             if self.tracker is not None and options != self.options:
                 self.stop_automatic("自动模式已停止。")
             self.options = options
+            self.settings_window = None
+            self.settings_commit = None
             window.destroy()
             if start and self.tracker is None:
                 self.toggle_automatic()
+            return True
 
         def stop():
-            if self.tracker is not None:
+            if save() and self.tracker is not None:
                 self.stop_automatic("自动模式已停止。")
-            window.destroy()
+
+        def close_settings(event):
+            save()
+            return "break"
 
         label(panel, "copyright 2026 xzxycx | MIT License", 9, fg=MUTED).pack(fill="x", pady=(0, 12))
         actions = tk.Frame(panel, bg=PANEL)
@@ -293,7 +330,9 @@ class App:
             button(actions, "开始自动", lambda: save(start=True), primary=True).pack(side="left")
         button(actions, "保存", save).pack(side="right")
         mode.bind("<<ComboboxSelected>>", update_mode)
-        window.bind("<Escape>", lambda event: window.destroy())
+        self.settings_commit = save
+        window.protocol("WM_DELETE_WINDOW", save)
+        window.bind("<Escape>", close_settings)
         update_mode()
 
     def open_image(self):
@@ -315,6 +354,8 @@ class App:
     def set_frame(self, image, source, title):
         if self.source != source or self.aspect_changed(image):
             self.geometry = Geometry()
+            self.manual_evaluation = None
+            self.reset_score_animation()
         self.frame = image
         self.source = source
         self.source_label.configure(text=title)
@@ -448,7 +489,8 @@ class App:
             self.geometry = Geometry()
         self.stream = BoardStream(self.mirror.capture, self.recognizer.recognize, self.geometry, find_rematch)
         self.tap_revision = -1
-        self.auto_result = None
+        self.manual_evaluation = None
+        self.reset_score_animation()
         self.show_player("我方", None)
         self.clear_analysis()
         self.update_controls()
@@ -466,7 +508,6 @@ class App:
         self.cancel_reaction()
         self.tracker = None
         self.rematch = None
-        self.auto_result = None
         self.update_controls()
         self.set_status(text, error=error)
         self.draw()
@@ -504,7 +545,7 @@ class App:
         self.tracker = GameTracker(self.tracker.options, red_to_move, detect_opening=False)
         self.tap_revision = -1
         self.side.current(0 if red_to_move else 1)
-        self.auto_result = None
+        self.reset_score_animation()
         self.show_player("我方", None)
         self.clear_analysis()
         self.set_status("正在重新确认当前棋盘。")
@@ -580,7 +621,7 @@ class App:
         self.clicked_at = monotonic()
         self.tap_revision = sample.revision
         self.tracker = GameTracker(tracker.options, None)
-        self.auto_result = None
+        self.reset_score_animation()
         rematch.waiting_for_opening = True
         self.set_status("已点击「再来一局」，正在等待新棋局。")
 
@@ -620,7 +661,6 @@ class App:
                     self.set_status("正在确认棋盘。" if not reading.uncertain else "识图有疑点，等待清晰的棋盘。")
         elif position != previous:
             self.cancel_reaction()
-            self.auto_result = None
             if self.rematch is not None:
                 self.rematch.waiting_for_opening = False
             if tracker.options.play:
@@ -629,13 +669,8 @@ class App:
             self.clear_analysis(redraw=False)
         if position is None:
             return
-        if self.auto_result is not None:
-            result = self.auto_result
-            if self.arrow is None:
-                self.show_analysis(position, result)
-            if result.move and not tracker.can_play(position):
-                self.set_status("等待对方走棋。" if tracker.options.play else "自动分析已更新。")
-            self.schedule_move(position, result)
+        if tracker.analysis is not None:
+            self.apply_live_analysis(tracker, position, tracker.analysis)
         elif not self.busy:
             self.submit_analysis(position, tracker)
 
@@ -661,6 +696,9 @@ class App:
                 return confirmed
         return None
 
+    def brilliant_baseline(self, tracker: GameTracker | None) -> int | None:
+        return tracker.previous_red_score if self.rematch is not None and tracker is not None else None
+
     def schedule_move(self, position, result):
         tracker = self.tracker
         if not result.move:
@@ -675,7 +713,8 @@ class App:
             return
         try:
             self.move_plan = MovePlan.create(
-                position, result.move, tracker.options, time_factor=result.move_time_factor(position),
+                position, result.move, tracker.options,
+                time_factor=result.move_time_factor(position, self.brilliant_baseline(tracker)),
             )
         except ValueError as error:
             self.stop_automatic(str(error), error=True)
@@ -969,12 +1008,13 @@ class App:
         self.update_controls()
         self.set_status("Pikafish 正在分析…")
         adaptive_time = tracker is not None and tracker.can_play(position)
-        Thread(target=self.run_analysis, args=(position, adaptive_time), daemon=True).start()
+        baseline = self.brilliant_baseline(tracker) if adaptive_time else None
+        Thread(target=self.run_analysis, args=(position, adaptive_time, baseline), daemon=True).start()
         self.root.after(75, self.check_analysis)
 
-    def run_analysis(self, position, adaptive_time: bool = False):
+    def run_analysis(self, position, adaptive_time: bool, previous_red_score: int | None):
         try:
-            result = analyze(position, adaptive_time=adaptive_time)
+            result = analyze(position, adaptive_time=adaptive_time, previous_red_score=previous_red_score)
         except (ValueError, OSError) as error:
             result = error
         self.result.put((position, result))
@@ -989,30 +1029,64 @@ class App:
         tracker = self.analysis_session
         self.analysis_session = None
         self.update_controls()
-        if tracker is not None and (self.tracker is not tracker or tracker.position != position):
-            return
+        if tracker is not None:
+            if self.tracker is not tracker:
+                return
+            if tracker.position is not position:
+                if tracker.previous_position is position and isinstance(result, Analysis):
+                    tracker.previous_red_score = result.red_cp
+                return
         if isinstance(result, Exception):
             if tracker is None:
                 self.set_status(str(result), error=True)
             else:
                 self.stop_automatic(str(result), error=True)
             return
-        if tracker is not None:
-            self.auto_result = result
-            if tracker.last_reading != position.screen_board():
-                return
-        self.show_analysis(position, result)
-        if tracker is not None:
-            if not tracker.can_play(position):
-                self.set_status("等待对方走棋。" if tracker.options.play else "自动分析已更新。")
-            self.schedule_move(position, result)
+        if tracker is None:
+            self.show_manual_analysis(position, result)
+            return
+        tracker.analysis = result
+        if tracker.last_reading == position.screen_board():
+            self.apply_live_analysis(tracker, position, result)
 
-    def show_analysis(self, position: Position, result: Analysis):
+    def apply_live_analysis(self, tracker: GameTracker, position: Position, result: Analysis):
+        can_play = tracker.can_play(position)
+        if self.arrow is None:
+            brilliant = (can_play and result.move is not None
+                         and result.move_time_factor(position, self.brilliant_baseline(tracker)) == 2)
+            self.show_analysis(position, result, tracker.previous_red_score, brilliant=brilliant)
+        if not can_play and result.move:
+            self.set_status("等待对方走棋。" if tracker.options.play else "自动分析已更新。")
+        self.schedule_move(position, result)
+
+    def show_manual_analysis(self, position: Position, result: Analysis):
+        previous_red_score = None
+        if self.manual_evaluation is not None:
+            last_position, last_result, last_baseline = self.manual_evaluation
+            if last_position == position:
+                previous_red_score = last_baseline
+            else:
+                try:
+                    if last_position.follow(position.screen_board()) == position:
+                        previous_red_score = last_result.red_cp
+                except ValueError:
+                    pass
+        self.manual_evaluation = position, result, previous_red_score
+        self.show_analysis(position, result, previous_red_score)
+
+    def show_analysis(self, position: Position, result: Analysis,
+                      previous_red_score: int | None = None, *, brilliant: bool = False):
         depth = f" · 深度 {result.depth}" if result.depth else ""
         if result.score_kind == "cp":
             scores = [f"{value:+d}" if value else "0"
                       for value in (result.red_score, -result.red_score)]
             detail = f"Pikafish 局势分（cp）{depth}"
+            if previous_red_score is not None:
+                change = result.red_score - previous_red_score
+                detail += (f"\n较上一步 · 红方 {change:+d} · 黑方 {-change:+d}"
+                           if change else "\n较上一步 · 持平（0 cp）")
+            if brilliant:
+                detail += "\n神之一手 · 思考 ×2"
         else:
             scores = ["胜势", "败势"] if result.red_score > 0 else ["败势", "胜势"]
             winner = "红方" if result.red_score > 0 else "黑方"
@@ -1024,6 +1098,10 @@ class App:
         self.last_score = result
         self.last_score_detail = detail
         self.score_detail.configure(text=detail)
+        share = black_score_share(result)
+        if self.score_bar_share is not None and share != self.score_bar_share:
+            self.score_trail = self.score_bar_share, monotonic()
+        self.score_bar_share = share
         self.draw_score_bar()
         if result.move:
             source, target = move_squares(result.move)
@@ -1037,6 +1115,18 @@ class App:
         self.draw()
         self.set_status("分析完成。")
 
+    def reset_score_animation(self):
+        self.score_bar_share = None
+        self.score_trail = None
+        if self.score_timer is not None:
+            self.root.after_cancel(self.score_timer)
+            self.score_timer = None
+        self.draw_score_bar()
+
+    def tick_score_bar(self):
+        self.score_timer = None
+        self.draw_score_bar()
+
     def draw_score_bar(self, event=None):
         canvas = self.score_bar
         canvas.delete("all")
@@ -1044,17 +1134,29 @@ class App:
         width, height = canvas.winfo_width(), canvas.winfo_height()
         if result is None or width < 3 or height < 3:
             return
-        if result.score_kind == "cp":
-            advantage = max(-SCORE_BAR_LIMIT, min(SCORE_BAR_LIMIT, result.red_score))
-            black_share = 0.5 - 0.45 * advantage / SCORE_BAR_LIMIT
-        else:
-            black_share = 0.05 if result.red_score > 0 else 0.95
+        black_share = black_score_share(result)
         divider = round(width * black_share)
         canvas.create_rectangle(0, 0, width, height, fill="#ee252b", width=0)
         canvas.create_rectangle(0, 0, divider, height, fill="#080a0a", width=0)
+        if self.score_trail is not None:
+            old_share, started_at = self.score_trail
+            progress = max(0, (monotonic() - started_at - SCORE_TRAIL_HOLD) / SCORE_TRAIL_DECAY)
+            if progress >= 1:
+                self.score_trail = None
+            else:
+                loss = width * (old_share - black_share)
+                visible_loss = copysign(max(2, abs(loss)), loss)
+                tail = max(0, min(width, round(divider + visible_loss * (1 - progress) ** 2)))
+                if tail != divider:
+                    left, right = sorted((divider, tail))
+                    canvas.create_rectangle(left, 0, right, height, fill=SCORE_TRAIL_COLOR, width=0)
+                if self.score_timer is None:
+                    self.score_timer = self.root.after(16, self.tick_score_bar)
         canvas.create_rectangle(0, 0, width - 1, height - 1, outline=LINE)
 
     def close(self):
+        if self.settings_commit is not None:
+            self.settings_commit()
         try:
             if self.tracker:
                 self.stop_automatic("自动模式已停止。")

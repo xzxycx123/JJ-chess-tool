@@ -17,13 +17,17 @@ SCORE = re.compile(r"\bscore (cp|mate) (-?\d+)")
 DEPTH = re.compile(r"\bdepth (\d+)")
 PV_MOVE = re.compile(rf"\bpv {MOVE.pattern}(?:\s|$)")
 FAST_PLAY_SCORE = 8
+BRILLIANT_GAIN = 200
 
 
-def _move_time_factor(kind: str, side_score: int) -> float:
+def _move_time_factor(kind: str, side_score: int, previous_side_score: int | None = None) -> float:
     if kind == "mate" and side_score > 0:
         return 0.0
-    if kind == "cp" and side_score >= FAST_PLAY_SCORE:
-        return 0.5
+    if kind == "cp":
+        if previous_side_score is not None and side_score - previous_side_score >= BRILLIANT_GAIN:
+            return 2.0
+        if side_score >= FAST_PLAY_SCORE:
+            return 0.5
     return 1.0
 
 
@@ -34,13 +38,18 @@ class Analysis:
     depth: int
     move: str | None
 
-    def move_time_factor(self, position: Position) -> float:
-        side_score = self.red_score if position.red_to_move else -self.red_score
-        return _move_time_factor(self.score_kind, side_score)
+    @property
+    def red_cp(self) -> int | None:
+        return self.red_score if self.score_kind == "cp" else None
+
+    def move_time_factor(self, position: Position, previous_red_score: int | None = None) -> float:
+        sign = 1 if position.red_to_move else -1
+        previous_side_score = None if previous_red_score is None else sign * previous_red_score
+        return _move_time_factor(self.score_kind, sign * self.red_score, previous_side_score)
 
 
 def analyze(position: Position, engine_dir: Path = ENGINE_DIR, milliseconds: int = 1500,
-            *, adaptive_time: bool = False) -> Analysis:
+            *, adaptive_time: bool = False, previous_red_score: int | None = None) -> Analysis:
     engine_path = engine_dir / ENGINE_NAME
     if not engine_path.is_file() or not (engine_dir / "pikafish.nnue").is_file():
         raise ValueError(f"找不到 Pikafish 程序或权重文件：{engine_dir}")
@@ -98,9 +107,13 @@ def analyze(position: Position, engine_dir: Path = ENGINE_DIR, milliseconds: int
         send("isready")
         wait_for("readyok")
         send(f"position fen {position.fen()}")
+        previous_side_score = None
+        if adaptive_time and previous_red_score is not None:
+            previous_side_score = previous_red_score if position.red_to_move else -previous_red_score
+        maximum_ms = milliseconds * (2 if previous_side_score is not None else 1)
         search_started = monotonic()
-        send(f"go movetime {milliseconds}")
-        response_deadline = search_started + 15 + milliseconds / 1000
+        send(f"go movetime {maximum_ms}")
+        response_deadline = search_started + 15 + maximum_ms / 1000
         stop_at = None
         stop_sent = False
         score = None
@@ -123,11 +136,11 @@ def analyze(position: Position, engine_dir: Path = ENGINE_DIR, milliseconds: int
                     depth = int(search_depth[1]) if search_depth else 0
                     if adaptive_time and not stop_sent:
                         # UCI scores here already use the side to move's perspective.
-                        factor = _move_time_factor(*score)
-                        if factor == 1:
+                        budget_ms = milliseconds * _move_time_factor(*score, previous_side_score)
+                        if budget_ms >= maximum_ms:
                             stop_at = None
                         elif PV_MOVE.search(line):
-                            stop_at = search_started + milliseconds / 1000 * factor
+                            stop_at = search_started + budget_ms / 1000
             elif line.startswith("bestmove "):
                 token = line.split()[1]
                 move = token if MOVE.fullmatch(token) else None

@@ -4,6 +4,7 @@ from math import isfinite
 from random import random, shuffle, uniform
 
 from board import Board, Position, Square, move_squares
+from engine import Analysis
 
 
 HESITATION_CHANCE = 0.20
@@ -97,6 +98,9 @@ class GameTracker:
         self.last_reading: Board | None = None
         self.position: Position | None = None
         self.expected: Position | None = None
+        self.analysis: Analysis | None = None
+        self.previous_position: Position | None = None
+        self.previous_red_score: int | None = None
 
     @property
     def play_red(self) -> bool | None:
@@ -114,27 +118,31 @@ class GameTracker:
             if self.position is None and self.first_red is not None:
                 self.position = Position.from_screen(board, self.first_red)
         elif board != self.position.screen_board():
-            self.position = self.position_after_gap(board)
+            previous = self.position
+            self.position, plies = self.position_after_gap(board)
+            self.previous_position = previous if plies == 1 else None
+            self.previous_red_score = self.analysis.red_cp if plies == 1 and self.analysis is not None else None
+            self.analysis = None
             self.expected = None
         return self.position
 
-    def position_after_gap(self, board: Board) -> Position:
+    def position_after_gap(self, board: Board) -> tuple[Position, int]:
         if self.expected is not None:
             if board == self.expected.screen_board():
-                return self.expected
+                return self.expected, 1
             try:
-                return self.expected.follow(board)
+                return self.expected.follow(board), 2
             except ValueError:
                 pass
         try:
-            return self.position.follow(board)
+            return self.position.follow(board), 1
         except ValueError:
             try:
-                return self.position.follow_two(board)
+                return self.position.follow_two(board), 2
             except ValueError:
                 if self.expected is None:
                     raise
-                return self.expected.follow_two(board)
+                return self.expected.follow_two(board), 3
 
     def can_play(self, position: Position) -> bool:
         return (self.options.play and self.play_red == position.red_to_move

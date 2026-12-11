@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parent
 EXE_NAME = "JJ-Chess-Tool-win64"
 PYTHON_ZIP = "JJ-Chess-Tool-python-win64"
 APP_FILES = (
-    "app.py", "board.py", "board_stream.py", "automation.py", "engine.py", "mirror.py", "rematch.py",
+    "app.py", "board.py", "board_stream.py", "automation.py", "engine.py", "mirror.py", "rematch.py", "settings.py",
     "start.cmd", "requirements.txt", "README.md", "THIRD_PARTY_NOTICES.md", "UI.png",
     "assets/rematch-button.png",
 )
